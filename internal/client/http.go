@@ -35,9 +35,24 @@ func (c *Client) handleHTTPChannel(newCh gossh.NewChannel) {
 		return
 	}
 	defer ch.Close()
-	go gossh.DiscardRequests(reqs)
+	ctx, cancel := channelContext(reqs)
+	defer cancel()
 
-	c.serveTunneledRequest(ch, bufio.NewReader(ch), data)
+	c.serveTunneledRequest(ctx, ch, bufio.NewReader(ch), data)
+}
+
+// channelContext discards a channel's requests and returns a context that ends
+// when the channel is fully closed: the edge closed it because the visitor left,
+// or the whole connection died. x/crypto closes reqs only then. The edge's
+// CloseWrite, which marks the end of every ordinary request body, arrives as EOF
+// on reads and does not touch reqs, so it cannot be mistaken for a departure.
+func channelContext(reqs <-chan *gossh.Request) (context.Context, context.CancelFunc) {
+	ctx, cancel := context.WithCancel(context.Background())
+	go func() {
+		defer cancel()
+		gossh.DiscardRequests(reqs)
+	}()
+	return ctx, cancel
 }
 
 // serveTunneledRequest forwards one HTTP request that arrived on an SSH channel
@@ -48,7 +63,11 @@ func (c *Client) handleHTTPChannel(newCh gossh.NewChannel) {
 // demand, or as a prelude already consumed from br for a pre-opened warm one. br
 // must be the reader the prelude was read from, since it may hold buffered
 // request bytes.
-func (c *Client) serveTunneledRequest(ch gossh.Channel, br *bufio.Reader, data protocol.HTTPChannelData) {
+//
+// ctx ends when the channel closes, which abandons the backend request. Without
+// that, a visitor who left while the backend was quiet (a long poll, an idle
+// event stream) left the request running in the backend indefinitely.
+func (c *Client) serveTunneledRequest(ctx context.Context, ch gossh.Channel, br *bufio.Reader, data protocol.HTTPChannelData) {
 	start := time.Now()
 
 	// Read the HTTP request from the channel
@@ -110,8 +129,12 @@ func (c *Client) serveTunneledRequest(ch gossh.Channel, br *bufio.Reader, data p
 	}
 
 	// Forward to local target
-	resp, err := c.httpClient.Do(req)
+	resp, err := c.httpClient.Do(req.WithContext(ctx))
 	if err != nil {
+		if ctx.Err() != nil {
+			logAbandoned(data, start)
+			return
+		}
 		slog.Error("target request failed",
 			"target", targetAddr,
 			"method", data.Method,
@@ -130,6 +153,10 @@ func (c *Client) serveTunneledRequest(ch gossh.Channel, br *bufio.Reader, data p
 	// Body writes still pass straight through, so streaming is unaffected.
 	hw := &headerCoalescingWriter{dst: ch}
 	if err := resp.Write(hw); err != nil {
+		if ctx.Err() != nil {
+			logAbandoned(data, start)
+			return
+		}
 		slog.Error("failed to write response to channel", "error", err)
 		return
 	}
@@ -183,6 +210,17 @@ func (c *Client) serveTunneledRequest(ch gossh.Channel, br *bufio.Reader, data p
 			"write_ms", writeMS,
 		)
 	}
+}
+
+// logAbandoned records a request whose channel closed before its response was
+// complete. That is routine (a closed tab, a cancelled fetch), so not an error,
+// but it is logged at info like any finished request: a long-lived request that
+// only ever ends this way would otherwise never appear in the log at all.
+func logAbandoned(data protocol.HTTPChannelData, start time.Time) {
+	slog.Info(fmt.Sprintf("%s %s → abandoned", data.Method, truncateURI(data.URI)),
+		"host", data.Host,
+		"ms", time.Since(start).Milliseconds(),
+	)
 }
 
 // handleUpgrade dials the backend directly and pipes the raw connection

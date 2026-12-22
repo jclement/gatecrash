@@ -2,6 +2,7 @@ package server
 
 import (
 	"bufio"
+	"context"
 	"errors"
 	"io"
 	"log/slog"
@@ -92,9 +93,21 @@ func (s *Server) proxyHTTP(w http.ResponseWriter, r *http.Request, tunnel *Tunne
 	}
 	defer ch.Close()
 
+	// Close the channel the moment the visitor leaves. Everything below blocks on
+	// the tunnel, not on the visitor, so a response that is quiet (an idle event
+	// stream, a long poll, a slow query) would otherwise be waited on for as long
+	// as the backend cared to hold it, and the backend would never learn that
+	// nobody was listening. The close is what tells the client agent to abandon
+	// its backend request.
+	stopWatching := context.AfterFunc(r.Context(), func() { ch.Close() })
+	defer stopWatching()
+
 	// Write the HTTP request in wire format to the channel
 	cw := &countingWriter{w: ch}
 	if err := r.Write(cw); err != nil {
+		if visitorLeft(r, tunnel.ID) {
+			return
+		}
 		slog.Error("failed to write request to tunnel", "tunnel", tunnel.ID, "error", err)
 		http.Error(w, "tunnel write failed", http.StatusBadGateway)
 		return
@@ -115,6 +128,9 @@ func (s *Server) proxyHTTP(w http.ResponseWriter, r *http.Request, tunnel *Tunne
 	chReader := bufio.NewReader(ch)
 	resp, err := http.ReadResponse(chReader, r)
 	if err != nil {
+		if visitorLeft(r, tunnel.ID) {
+			return
+		}
 		slog.Error("failed to read response from tunnel", "tunnel", tunnel.ID, "error", err)
 		http.Error(w, "tunnel read failed", http.StatusBadGateway)
 		return
@@ -123,6 +139,9 @@ func (s *Server) proxyHTTP(w http.ResponseWriter, r *http.Request, tunnel *Tunne
 
 	// Check for WebSocket upgrade
 	if isWebSocketUpgrade(resp) {
+		// From here the hijacked connection's own copy loops notice either side
+		// leaving; net/http stops watching the visitor once it is hijacked.
+		stopWatching()
 		s.handleWebSocketUpgrade(w, ch, chReader, resp)
 		return
 	}
@@ -153,6 +172,10 @@ func (s *Server) proxyHTTP(w http.ResponseWriter, r *http.Request, tunnel *Tunne
 	// visitor hung up, which is routine on any streamed or cancelled request.
 	var srcErr *sourceError
 	if errors.As(copyErr, &srcErr) {
+		// Closing the channel on departure cuts the body short too, by design.
+		if visitorLeft(r, tunnel.ID) {
+			return
+		}
 		slog.Error("truncated response body from tunnel",
 			"tunnel", tunnel.ID,
 			"uri", data.URI,
@@ -176,6 +199,17 @@ func (s *Server) proxyHTTP(w http.ResponseWriter, r *http.Request, tunnel *Tunne
 		// pre-open channels, or draining its pool faster than it refills.
 		"warm", warm,
 	)
+}
+
+// visitorLeft reports whether r's visitor has gone, in which case a tunnel error
+// is our own closing of the channel rather than a fault worth reporting.
+func visitorLeft(r *http.Request, tunnelID string) bool {
+	if r.Context().Err() == nil {
+		return false
+	}
+	slog.Debug("visitor left before the response finished",
+		"tunnel", tunnelID, "method", r.Method, "uri", r.RequestURI, "host", r.Host)
+	return true
 }
 
 // handleWebSocketUpgrade hijacks the connection for bidirectional streaming.

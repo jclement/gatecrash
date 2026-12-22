@@ -1,0 +1,165 @@
+package server
+
+import (
+	"bufio"
+	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+
+	gossh "golang.org/x/crypto/ssh"
+
+	"github.com/jclement/gatecrash/internal/protocol"
+)
+
+// tunnelTo serves visitors through proxyHTTP over a real SSH connection whose
+// far end hands each request channel to agent. A real connection matters: what
+// is tested is how closing a channel looks from the other side.
+func tunnelTo(t *testing.T, agent func(gossh.Channel, <-chan *gossh.Request)) *httptest.Server {
+	t.Helper()
+	_, key, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	signer, err := gossh.NewSignerFromKey(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	serverConfig := &gossh.ServerConfig{NoClientAuth: true}
+	serverConfig.AddHostKey(signer)
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+
+	edge := make(chan gossh.Conn, 1)
+	go func() {
+		defer close(edge)
+		nc, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		conn, chans, reqs, err := gossh.NewServerConn(nc, serverConfig)
+		if err != nil {
+			return
+		}
+		go gossh.DiscardRequests(reqs)
+		go func() {
+			for newCh := range chans {
+				newCh.Reject(gossh.UnknownChannelType, "")
+			}
+		}()
+		edge <- conn
+	}()
+	client, err := gossh.Dial("tcp", ln.Addr().String(), &gossh.ClientConfig{HostKeyCallback: gossh.InsecureIgnoreHostKey()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { client.Close() })
+	opens := client.HandleChannelOpen(protocol.ChannelHTTP)
+	go func() {
+		for newCh := range opens {
+			ch, reqs, err := newCh.Accept()
+			if err == nil {
+				go agent(ch, reqs)
+			}
+		}
+	}()
+	conn, ok := <-edge
+	if !ok {
+		t.Fatal("SSH handshake failed")
+	}
+	tunnel := &TunnelState{ID: "t1", Type: "http"}
+	tunnel.AddClient(conn, "127.0.0.1:1")
+	s := &Server{}
+	visitors := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		s.proxyHTTP(w, r, tunnel)
+	}))
+	t.Cleanup(visitors.Close)
+	return visitors
+}
+
+// TestVisitorLeavingClosesChannel: nothing travels on a quiet response, so the
+// edge has to notice the visitor leaving by itself and close the channel, which
+// is the client agent's only cue to abandon the backend request.
+func TestVisitorLeavingClosesChannel(t *testing.T) {
+	for name, reply := range map[string]string{
+		"before headers": "",
+		"quiet stream":   "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			received, closed := make(chan struct{}), make(chan struct{})
+			visitors := tunnelTo(t, func(ch gossh.Channel, reqs <-chan *gossh.Request) {
+				if _, err := http.ReadRequest(bufio.NewReader(ch)); err != nil {
+					t.Errorf("agent read request: %v", err)
+				}
+				io.WriteString(ch, reply)
+				close(received)
+				gossh.DiscardRequests(reqs) // returns only when the channel closes
+				close(closed)
+			})
+			ctx, leave := context.WithCancel(context.Background())
+			defer leave()
+			req, _ := http.NewRequestWithContext(ctx, "GET", visitors.URL, nil)
+			if reply == "" {
+				go func() { <-received; leave() }()
+				if _, err := http.DefaultClient.Do(req); err == nil {
+					t.Fatal("got a response to an unanswered request")
+				}
+			} else {
+				resp, err := http.DefaultClient.Do(req)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer resp.Body.Close()
+				if _, err := io.ReadFull(resp.Body, make([]byte, 5)); err != nil {
+					t.Fatal(err)
+				}
+				leave()
+			}
+			select {
+			case <-closed:
+			case <-time.After(5 * time.Second):
+				t.Fatal("channel still open 5s after the visitor left")
+			}
+		})
+	}
+}
+
+// TestPatientVisitorGetsSlowResponse: a visitor who posts a body and waits must
+// not be mistaken for one who left.
+func TestPatientVisitorGetsSlowResponse(t *testing.T) {
+	visitors := tunnelTo(t, func(ch gossh.Channel, reqs <-chan *gossh.Request) {
+		defer ch.Close()
+		gone := make(chan struct{})
+		go func() { gossh.DiscardRequests(reqs); close(gone) }()
+		req, err := http.ReadRequest(bufio.NewReader(ch))
+		if err != nil {
+			t.Errorf("agent read request: %v", err)
+			return
+		}
+		body, _ := io.ReadAll(req.Body)
+		select {
+		case <-gone:
+			t.Error("channel closed while the visitor was waiting")
+		case <-time.After(300 * time.Millisecond):
+		}
+		(&http.Response{StatusCode: 200, ProtoMajor: 1, ProtoMinor: 1, ContentLength: int64(len(body)),
+			Body: io.NopCloser(strings.NewReader(string(body)))}).Write(ch)
+	})
+	resp, err := http.Post(visitors.URL, "text/plain", strings.NewReader("echo"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if body, err := io.ReadAll(resp.Body); err != nil || string(body) != "echo" {
+		t.Fatalf("body %q, err %v", body, err)
+	}
+}

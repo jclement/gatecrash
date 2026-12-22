@@ -65,8 +65,9 @@ func (c *Client) maintainWarmPool(ctx context.Context, conn *gossh.Client, connD
 
 		go func() {
 			defer func() { <-slots }()
-			go gossh.DiscardRequests(reqs)
-			if !c.handleWarmChannel(ch) {
+			chCtx, cancel := channelContext(reqs)
+			defer cancel()
+			if !c.handleWarmChannel(chCtx, ch) {
 				// Closed without being used. Pause before replacing it so a
 				// server that is not yet ready — or a connection on its way
 				// out — cannot turn this into a hot loop.
@@ -89,7 +90,7 @@ func (c *Client) maintainWarmPool(ctx context.Context, conn *gossh.Client, connD
 // lifetime of an on-demand channel. Reusing it for a second request would save
 // nothing further (the open cost is already gone) while making a single HTTP
 // framing error desynchronise every later request on that channel.
-func (c *Client) handleWarmChannel(ch gossh.Channel) bool {
+func (c *Client) handleWarmChannel(ctx context.Context, ch gossh.Channel) bool {
 	defer ch.Close()
 
 	// Blocks until the server writes a prelude, which is the normal resting state
@@ -103,6 +104,6 @@ func (c *Client) handleWarmChannel(ch gossh.Channel) bool {
 
 	// br may already hold request bytes read alongside the prelude, so it — not
 	// the raw channel — has to be what the request is parsed from.
-	c.serveTunneledRequest(ch, br, *data)
+	c.serveTunneledRequest(ctx, ch, br, *data)
 	return true
 }
