@@ -158,6 +158,12 @@ func (s *Server) proxyHTTP(w http.ResponseWriter, r *http.Request, tunnel *Tunne
 	n, copyErr := flushingCopy(w, resp.Body)
 	tunnel.Metrics.BytesOut.Add(n)
 
+	// A body with neither a length nor chunking ends when the channel does, so our
+	// own closing of the channel reads as a normal end rather than an error.
+	if copyErr == nil && resp.ContentLength < 0 && len(resp.TransferEncoding) == 0 {
+		abortIfVisitorLeft(r, tunnel.ID)
+	}
+
 	// A read failure here means the backend promised more body than it delivered
 	// (its keep-alive connection closed mid-response, say). The status line and
 	// headers are already on the wire, so this cannot be turned into a 502 — and

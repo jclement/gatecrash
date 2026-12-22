@@ -173,6 +173,7 @@ func TestHalfClosedVisitorNeverGetsFalseSuccess(t *testing.T) {
 	for name, reply := range map[string]string{
 		"before headers": "",
 		"mid body":       "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n",
+		"unknown length": "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nhello",
 	} {
 		t.Run(name, func(t *testing.T) {
 			received := make(chan struct{})

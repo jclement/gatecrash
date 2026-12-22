@@ -243,6 +243,7 @@ const upgradeSetupTimeout = 10 * time.Second
 // is running the channel's own EOF ends it, after anything still buffered has
 // been delivered.
 func (c *Client) handleUpgrade(ctx context.Context, ch gossh.Channel, br *bufio.Reader, req *http.Request, data protocol.HTTPChannelData) {
+	start := time.Now()
 	target, _, tlsMode := c.resolveTarget(data.Host)
 
 	var conn net.Conn
@@ -250,6 +251,10 @@ func (c *Client) handleUpgrade(ctx context.Context, ch gossh.Channel, br *bufio.
 
 	conn, err = (&net.Dialer{Timeout: upgradeSetupTimeout}).DialContext(ctx, "tcp", target)
 	if err != nil {
+		if ctx.Err() != nil {
+			logAbandoned(data, start)
+			return
+		}
 		slog.Error("upgrade: failed to connect to target",
 			"target", target,
 			"error", err,
@@ -271,6 +276,10 @@ func (c *Client) handleUpgrade(ctx context.Context, ch gossh.Channel, br *bufio.
 		err := tlsConn.HandshakeContext(hsCtx)
 		cancel()
 		if err != nil {
+			if ctx.Err() != nil {
+				logAbandoned(data, start)
+				return
+			}
 			slog.Error("upgrade: TLS handshake failed",
 				"target", target,
 				"error", err,
@@ -283,6 +292,10 @@ func (c *Client) handleUpgrade(ctx context.Context, ch gossh.Channel, br *bufio.
 
 	// Write raw HTTP request to backend (preserves Connection: Upgrade, etc.)
 	if err := req.Write(conn); err != nil {
+		if ctx.Err() != nil {
+			logAbandoned(data, start)
+			return
+		}
 		slog.Error("upgrade: failed to write request to target",
 			"target", target,
 			"error", err,

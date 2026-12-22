@@ -43,6 +43,12 @@ type Config struct {
 // wedged backend does not accumulate stuck goroutines and SSH channels.
 const responseHeaderTimeout = 60 * time.Second
 
+// connectTimeout bounds everything between dialing the server and being ready to
+// serve. The SSH library's own timeout covers only the dial, so a server that
+// accepted and then went silent would otherwise stop the client reconnecting for
+// good: the heartbeat that catches a dead link has not started yet.
+const connectTimeout = 30 * time.Second
+
 // maxIdleConnsPerBackend caps idle keep-alive connections held open to the local
 // backend. Sized for a page load's worth of concurrent asset requests rather
 // than Go's default of 2, which forces a fresh dial for every request past the
@@ -177,6 +183,10 @@ func (c *Client) connect(ctx context.Context) error {
 		tc.SetKeepAlivePeriod(30 * time.Second)
 	}
 
+	netConn.SetDeadline(time.Now().Add(connectTimeout))
+	stopWatching := context.AfterFunc(ctx, func() { netConn.Close() })
+	defer stopWatching()
+
 	sshClientConn, chans, reqs, err := gossh.NewClientConn(netConn, c.cfg.ServerAddr, sshConfig)
 	if err != nil {
 		netConn.Close()
@@ -206,7 +216,10 @@ func (c *Client) connect(ctx context.Context) error {
 	infoMsg := protocol.ControlMessage{Type: protocol.ControlClientInfo}
 	infoMsg.Data, _ = json.Marshal(info)
 	infoBytes, _ := json.Marshal(infoMsg)
-	controlCh.Write(infoBytes)
+	if _, err := controlCh.Write(infoBytes); err != nil {
+		return fmt.Errorf("send client info: %w", err)
+	}
+	netConn.SetDeadline(time.Time{})
 
 	// Start heartbeat. This probes the server over the SSH connection and tears
 	// the connection down (triggering a reconnect) if the link goes half-open.
