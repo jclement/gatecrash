@@ -153,6 +153,12 @@ func (s *Server) proxyHTTP(w http.ResponseWriter, r *http.Request, tunnel *Tunne
 		}
 	}
 	w.WriteHeader(resp.StatusCode)
+	// Send the headers of an open-ended response now. An event stream may have
+	// nothing to say for minutes, and until its headers arrive the visitor cannot
+	// tell it from a request that was never answered, so they give up and retry.
+	if flusher, ok := w.(http.Flusher); ok && resp.ContentLength < 0 && r.Method != http.MethodHead {
+		flusher.Flush()
+	}
 
 	// Stream response body with byte counting.
 	n, copyErr := flushingCopy(w, resp.Body)

@@ -223,3 +223,23 @@ func TestHalfClosedVisitorNeverGetsFalseSuccess(t *testing.T) {
 		})
 	}
 }
+
+// TestQuietStreamHeadersArrive: a stream that has nothing to say yet has still
+// been answered, and the visitor has to be able to see that.
+func TestQuietStreamHeadersArrive(t *testing.T) {
+	visitors := tunnelTo(t, func(ch gossh.Channel, reqs <-chan *gossh.Request) {
+		if _, err := http.ReadRequest(bufio.NewReader(ch)); err != nil {
+			t.Errorf("agent read request: %v", err)
+		}
+		io.WriteString(ch, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n")
+		gossh.DiscardRequests(reqs)
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	req, _ := http.NewRequestWithContext(ctx, "GET", visitors.URL, nil)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("no headers while the stream was quiet: %v", err)
+	}
+	resp.Body.Close()
+}

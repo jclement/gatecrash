@@ -73,6 +73,10 @@ func (c *Client) serveTunneledRequest(ctx context.Context, ch gossh.Channel, br 
 	// Read the HTTP request from the channel
 	req, err := http.ReadRequest(br)
 	if err != nil {
+		if err == io.EOF || ctx.Err() != nil {
+			logAbandoned(data, start) // closed before the request was sent
+			return
+		}
 		slog.Error("failed to read request from channel", "error", err)
 		writeErrorResponse(ch, http.StatusBadGateway, "failed to read request")
 		return
