@@ -243,3 +243,26 @@ func TestQuietStreamHeadersArrive(t *testing.T) {
 	}
 	resp.Body.Close()
 }
+
+// TestFailedDownloadOverHTTP10: HTTP/1.0 ends a body by closing, so once headers
+// are out a failure looks like the end. One that comes before any body must
+// therefore never reach the visitor as a response at all.
+func TestFailedDownloadOverHTTP10(t *testing.T) {
+	visitors := tunnelTo(t, func(ch gossh.Channel, _ <-chan *gossh.Request) {
+		if _, err := http.ReadRequest(bufio.NewReader(ch)); err != nil {
+			t.Errorf("agent read request: %v", err)
+		}
+		io.WriteString(ch, "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nTransfer-Encoding: chunked\r\n\r\n")
+		ch.Close()
+	})
+	conn, err := net.Dial("tcp", visitors.Listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	conn.SetDeadline(time.Now().Add(5 * time.Second))
+	io.WriteString(conn, "GET / HTTP/1.0\r\nHost: example.test\r\n\r\n")
+	if got, err := io.ReadAll(conn); err != nil || len(got) > 0 {
+		t.Fatalf("got %q, err %v; want the connection closed without a response", got, err)
+	}
+}

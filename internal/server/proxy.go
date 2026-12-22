@@ -156,8 +156,13 @@ func (s *Server) proxyHTTP(w http.ResponseWriter, r *http.Request, tunnel *Tunne
 	// Send the headers of an open-ended response now. An event stream may have
 	// nothing to say for minutes, and until its headers arrive the visitor cannot
 	// tell it from a request that was never answered, so they give up and retry.
-	if flusher, ok := w.(http.Flusher); ok && resp.ContentLength < 0 && r.Method != http.MethodHead {
-		flusher.Flush()
+	//
+	// Not for HTTP/1.0, where the close that reports a failure is also how a body
+	// ends, so a download that then failed would pass for an empty success. Nor
+	// without a type, which net/http can only infer from the first bytes.
+	openEnded := resp.ContentLength < 0 && resp.Header.Get("Content-Type") != ""
+	if openEnded && r.ProtoAtLeast(1, 1) && r.Method != http.MethodHead {
+		http.NewResponseController(w).Flush()
 	}
 
 	// Stream response body with byte counting.
