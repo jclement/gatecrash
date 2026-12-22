@@ -1208,6 +1208,10 @@ func (s *Server) handleRegenerateSecret(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
+	if t := s.registry.FindByID(tunnelID); t != nil {
+		t.DisconnectClients()
+	}
+
 	slog.Info("regenerated tunnel secret", "tunnel", tunnelID)
 	s.auditLog.Log(s.actorName(r), "tunnel.regenerate", fmt.Sprintf("Regenerated secret for tunnel %q", tunnelID))
 	w.Header().Set("Content-Type", "application/json")

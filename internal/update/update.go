@@ -119,6 +119,12 @@ func SelfUpdate(downloadURL, checksumURL, binaryName string) error {
 	if err := validateDownloadURL(downloadURL); err != nil {
 		return fmt.Errorf("download URL validation failed: %w", err)
 	}
+	if checksumURL == "" {
+		return fmt.Errorf("release has no checksums, refusing to install it unverified")
+	}
+	if err := validateDownloadURL(checksumURL); err != nil {
+		return fmt.Errorf("checksum URL validation failed: %w", err)
+	}
 
 	slog.Info("downloading update", "url", downloadURL)
 
@@ -169,19 +175,12 @@ func SelfUpdate(downloadURL, checksumURL, binaryName string) error {
 		return fmt.Errorf("setting permissions: %w", err)
 	}
 
-	// Verify checksum if available
-	if checksumURL != "" {
-		if err := validateDownloadURL(checksumURL); err != nil {
-			os.Remove(tmpPath)
-			return fmt.Errorf("checksum URL validation failed: %w", err)
-		}
-		assetName := fmt.Sprintf("%s_%s_%s", binaryName, runtime.GOOS, runtime.GOARCH)
-		if err := verifyChecksum(tmpPath, checksumURL, assetName); err != nil {
-			os.Remove(tmpPath)
-			return fmt.Errorf("checksum verification failed: %w", err)
-		}
-		slog.Info("checksum verified")
+	assetName := fmt.Sprintf("%s_%s_%s", binaryName, runtime.GOOS, runtime.GOARCH)
+	if err := verifyChecksum(tmpPath, checksumURL, assetName); err != nil {
+		os.Remove(tmpPath)
+		return fmt.Errorf("checksum verification failed: %w", err)
 	}
+	slog.Info("checksum verified")
 
 	// Atomic rename within the same directory/filesystem. This replaces the
 	// directory entry without modifying the running binary's inode, so it

@@ -268,6 +268,21 @@ func (t *TunnelState) RemoveClient(conn ssh.Conn) {
 	closeWarmChannels(state)
 }
 
+// DisconnectClients drops every connected client, so that a credential which is
+// no longer valid stops carrying traffic at once.
+func (t *TunnelState) DisconnectClients() {
+	t.mu.RLock()
+	conns := make([]ssh.Conn, 0, len(t.clients))
+	for conn := range t.clients {
+		conns = append(conns, conn)
+	}
+	t.mu.RUnlock()
+	for _, conn := range conns {
+		t.RemoveClient(conn)
+		conn.Close()
+	}
+}
+
 // ClientCount returns the number of connected clients.
 func (t *TunnelState) ClientCount() int {
 	t.mu.RLock()
@@ -425,8 +440,15 @@ func (r *Registry) AllTunnels() []*TunnelState {
 
 // Reload updates the registry with new tunnel specs.
 // Existing tunnels keep their connection state and metrics.
-// New tunnels are added, removed tunnels are dropped (connections will be closed by SSH).
+// New tunnels are added, removed tunnels are dropped and their clients disconnected.
 func (r *Registry) Reload(specs []TunnelSpec) {
+	for _, t := range r.replaceTunnels(specs) {
+		t.DisconnectClients()
+	}
+}
+
+// replaceTunnels swaps in the new set and returns the tunnels no longer in it.
+func (r *Registry) replaceTunnels(specs []TunnelSpec) (removed []*TunnelState) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
@@ -452,7 +474,14 @@ func (r *Registry) Reload(specs []TunnelSpec) {
 		}
 	}
 
+	for id, t := range r.byID {
+		if newByID[id] == nil {
+			removed = append(removed, t)
+		}
+	}
+
 	r.byID = newByID
 	r.byHost = newByHost
 	r.byPort = newByPort
+	return removed
 }

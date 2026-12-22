@@ -79,7 +79,12 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	// IP policy gate. Clients in a permanent range or holding a live self-service
 	// grant pass; everyone else is shown a page to authorize their current IP.
-	if pol := s.registry.FindIPPolicy(tunnel.IPPolicy()); pol != nil {
+	if id := tunnel.IPPolicy(); id != "" {
+		pol := s.registry.FindIPPolicy(id)
+		if pol == nil {
+			s.denyMissingPolicy(w, r, tunnel, id)
+			return
+		}
 		ip := clientIP(r)
 		if !pol.Allows(ip) && !s.ipAllow.IsGranted(pol.ID, ip) {
 			slog.Debug("ip policy blocked", "tunnel", tunnel.ID, "policy", pol.ID, "ip", ip, "host", host)
@@ -89,7 +94,12 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Auth policy gate (any enabled method satisfies it).
-	if pol := s.registry.FindAuthPolicy(tunnel.AuthPolicy()); pol != nil {
+	if id := tunnel.AuthPolicy(); id != "" {
+		pol := s.registry.FindAuthPolicy(id)
+		if pol == nil {
+			s.denyMissingPolicy(w, r, tunnel, id)
+			return
+		}
 		if !s.enforceAuthPolicy(w, r, host, pol) {
 			return // enforceAuthPolicy already wrote a response (challenge/deny)
 		}
@@ -98,27 +108,50 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	s.proxyHTTP(w, r, tunnel)
 }
 
+// denyMissingPolicy refuses a request whose tunnel names a policy that is not
+// loaded, as happens for an instant while policies are being changed. Access
+// that cannot be checked is not granted.
+func (s *Server) denyMissingPolicy(w http.ResponseWriter, r *http.Request, tunnel *TunnelState, id string) {
+	slog.Warn("access policy not loaded, refusing request", "tunnel", tunnel.ID, "policy", id)
+	s.serveErrorPage(w, r, http.StatusServiceUnavailable, "Temporarily Unavailable",
+		"Access rules for this service are being updated. Please try again.")
+}
+
 // stripTrustedHeaders removes every server-owned identity header from an inbound
 // request so a client can never spoof them. The whole X-Gatecrash-* namespace is
 // reserved for the server; auth policies re-inject identity only after a verified
 // login (or static-password) success.
 func stripTrustedHeaders(h http.Header) {
 	for name := range h {
-		if len(name) >= len(trustedHeaderPrefix) &&
-			strings.EqualFold(name[:len(trustedHeaderPrefix)], trustedHeaderPrefix) {
-			h.Del(name)
+		if strings.HasPrefix(foldHeaderName(name), trustedHeaderPrefix) {
+			delete(h, name)
 		}
 	}
 }
 
-const trustedHeaderPrefix = "X-Gatecrash-"
+const trustedHeaderPrefix = "x-gatecrash-"
+
+// foldHeaderName reduces a header name to the form in which backends may compare
+// it: many (CGI, PHP, WSGI) cannot tell an underscore from a hyphen.
+func foldHeaderName(name string) string {
+	return strings.ReplaceAll(strings.ToLower(name), "_", "-")
+}
+
+// delHeaderVariants deletes every spelling of name.
+func delHeaderVariants(h http.Header, name string) {
+	for k := range h {
+		if foldHeaderName(k) == foldHeaderName(name) {
+			delete(h, k)
+		}
+	}
+}
 
 // enforceAuthPolicy authenticates a request against an auth policy: a logged-in
 // user in the allowed set, OR the service secret. Returns true to proceed;
 // false means it already wrote a response (a login redirect, a 401, or a 403).
 // On success it injects the identity headers.
 func (s *Server) enforceAuthPolicy(w http.ResponseWriter, r *http.Request, host string, pol *AuthPolicyState) bool {
-	r.Header.Del(pol.headerName())
+	delHeaderVariants(r.Header, pol.headerName())
 	r.Header.Del("X-Gatecrash-Role")
 	r.Header.Del("X-Gatecrash-Id")
 

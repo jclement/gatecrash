@@ -3,70 +3,114 @@ package server
 import (
 	"bufio"
 	"crypto/tls"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
 	"net"
+	"sync"
 	"time"
 )
 
-// sniListener wraps a raw TCP listener. On Accept it peeks at the TLS
-// ClientHello to extract the SNI. If the SNI matches a passthrough tunnel the
-// connection is forwarded directly (raw bytes) and Accept loops again. Otherwise
-// the TLS handshake is completed and the resulting tls.Conn is returned to the
-// caller (http.Serve).
+// sniListener wraps a raw TCP listener, peeking at each connection's TLS
+// ClientHello for its SNI. One that matches a passthrough tunnel is forwarded
+// as raw bytes. Any other is returned from Accept, wrapped for TLS termination.
+//
+// Every connection is peeked at in its own goroutine, so one that connects and
+// says nothing holds up nobody else.
 type sniListener struct {
 	inner     net.Listener
 	tlsConfig *tls.Config
 	server    *Server
+
+	accepted  chan acceptResult
+	done      chan struct{}
+	closeOnce sync.Once
 }
 
+type acceptResult struct {
+	conn net.Conn
+	err  error
+}
+
+// sniPeekTimeout bounds the wait for a ClientHello.
+const sniPeekTimeout = 5 * time.Second
+
 func (s *Server) newSNIListener(inner net.Listener) net.Listener {
-	return &sniListener{
+	l := &sniListener{
 		inner:     inner,
 		tlsConfig: s.tlsConfig,
 		server:    s,
+		accepted:  make(chan acceptResult),
+		done:      make(chan struct{}),
+	}
+	go l.acceptLoop()
+	return l
+}
+
+// acceptLoop runs until Close. Errors go to http.Serve, which knows which to
+// retry; handing one over waits for its next Accept, and so for its backoff.
+func (l *sniListener) acceptLoop() {
+	for {
+		conn, err := l.inner.Accept()
+		if err == nil {
+			go l.route(conn)
+			continue
+		}
+		if !l.deliver(acceptResult{err: err}) || errors.Is(err, net.ErrClosed) {
+			return
+		}
+	}
+}
+
+// deliver hands r to Accept, reporting false if the listener closed first.
+func (l *sniListener) deliver(r acceptResult) bool {
+	select {
+	case l.accepted <- r:
+		return true
+	case <-l.done:
+		return false
+	}
+}
+
+// route sends one connection to its passthrough tunnel or to Accept.
+func (l *sniListener) route(conn net.Conn) {
+	conn.SetReadDeadline(time.Now().Add(sniPeekTimeout))
+	br := bufio.NewReader(conn)
+	sni, err := peekClientHelloSNI(br)
+	if err != nil {
+		slog.Debug("SNI peek failed, completing TLS handshake anyway", "remote", conn.RemoteAddr(), "error", err)
+	}
+	conn.SetReadDeadline(time.Time{})
+
+	pc := &prefixConn{Conn: conn, reader: br}
+	if sni != "" {
+		tunnel := l.server.registry.FindByHostname(sni)
+		if tunnel != nil && tunnel.IsTLSPassthrough() {
+			slog.Debug("TLS passthrough", "sni", sni, "tunnel", tunnel.ID, "remote", conn.RemoteAddr())
+			l.server.handleTCPConn(pc, tunnel)
+			return
+		}
+	}
+	if !l.deliver(acceptResult{conn: tls.Server(pc, l.tlsConfig)}) {
+		conn.Close()
 	}
 }
 
 func (l *sniListener) Accept() (net.Conn, error) {
-	for {
-		conn, err := l.inner.Accept()
-		if err != nil {
-			return nil, err
-		}
-
-		// Set a deadline for the SNI peek so a slow/malicious client
-		// cannot block the accept loop indefinitely.
-		conn.SetReadDeadline(time.Now().Add(5 * time.Second))
-
-		br := bufio.NewReader(conn)
-		sni, err := peekClientHelloSNI(br)
-		if err != nil {
-			slog.Debug("SNI peek failed, completing TLS handshake anyway", "remote", conn.RemoteAddr(), "error", err)
-		}
-
-		// Clear the deadline before handing the connection off.
-		conn.SetReadDeadline(time.Time{})
-
-		pc := &prefixConn{Conn: conn, reader: br}
-
-		if sni != "" {
-			tunnel := l.server.registry.FindByHostname(sni)
-			if tunnel != nil && tunnel.IsTLSPassthrough() {
-				slog.Debug("TLS passthrough", "sni", sni, "tunnel", tunnel.ID, "remote", conn.RemoteAddr())
-				go l.server.handleTCPConn(pc, tunnel)
-				continue // don't return this conn to http.Serve
-			}
-		}
-
-		// Normal TLS termination
-		tlsConn := tls.Server(pc, l.tlsConfig)
-		return tlsConn, nil
+	select {
+	case r := <-l.accepted:
+		return r.conn, r.err
+	case <-l.done:
+		return nil, net.ErrClosed
 	}
 }
 
-func (l *sniListener) Close() error   { return l.inner.Close() }
+func (l *sniListener) Close() error {
+	l.closeOnce.Do(func() { close(l.done) })
+	return l.inner.Close()
+}
+
 func (l *sniListener) Addr() net.Addr { return l.inner.Addr() }
 
 // prefixConn wraps a net.Conn with a bufio.Reader so that bytes already

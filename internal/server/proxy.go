@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 
@@ -17,8 +18,24 @@ import (
 	"github.com/jclement/gatecrash/internal/protocol"
 )
 
+// maxRequestMetadata bounds what a visitor can put into a channel-open message.
+// The SSH library drops the whole connection over a packet larger than 256KB,
+// and every other request on that tunnel with it.
+const maxRequestMetadata = 128 * 1024
+
 // proxyHTTP forwards an HTTP request through the SSH tunnel to the client.
 func (s *Server) proxyHTTP(w http.ResponseWriter, r *http.Request, tunnel *TunnelState) {
+	// Checked here as well as in the agent, because older agents do not check.
+	// The parse is the agent's own, which is stricter than net/http's.
+	if _, err := url.Parse("http://backend" + r.RequestURI); err != nil || !strings.HasPrefix(r.RequestURI, "/") {
+		http.Error(w, "request target must be a valid path", http.StatusBadRequest)
+		return
+	}
+	if len(r.RequestURI)+len(r.Host)+len(r.Method) > maxRequestMetadata {
+		http.Error(w, "request target too long", http.StatusRequestURITooLong)
+		return
+	}
+
 	conn, connState, releaseConn := tunnel.AcquireConnState()
 	defer releaseConn()
 	if conn == nil {
@@ -36,6 +53,8 @@ func (s *Server) proxyHTTP(w http.ResponseWriter, r *http.Request, tunnel *Tunne
 	if host, _, err := net.SplitHostPort(clientIP); err == nil {
 		clientIP = host
 	}
+
+	sanitizeForwardedHeaders(r)
 
 	data := protocol.HTTPChannelData{
 		RequestID:    uuid.NewString(),
@@ -83,8 +102,11 @@ func (s *Server) proxyHTTP(w http.ResponseWriter, r *http.Request, tunnel *Tunne
 			// Evict it from the pool FIRST so no concurrent request picks it, then
 			// close it: that unblocks the parked OpenChannel goroutine and forces the
 			// client to reconnect cleanly instead of lingering as an unusable zombie.
-			tunnel.RemoveClient(conn)
-			conn.Close()
+			// A refusal is an answer, so the transport is fine and stays.
+			if !channelRefused(err) {
+				tunnel.RemoveClient(conn)
+				conn.Close()
+			}
 			slog.Error("failed to open HTTP channel", "tunnel", tunnel.ID, "error", err)
 			http.Error(w, "tunnel unavailable", http.StatusBadGateway)
 			return
@@ -210,6 +232,20 @@ func (s *Server) proxyHTTP(w http.ResponseWriter, r *http.Request, tunnel *Tunne
 		// pre-open channels, or draining its pool faster than it refills.
 		"warm", warm,
 	)
+}
+
+// sanitizeForwardedHeaders drops what a visitor has no business telling the
+// backend. This is the first hop, so an inbound address chain is only a claim,
+// and Connection may name headers for the backend to discard.
+func sanitizeForwardedHeaders(r *http.Request) {
+	r.Header.Del("X-Forwarded-For")
+	r.Header.Del("X-Forwarded-Port")
+	r.Header.Del("Forwarded")
+	if isUpgradeRequest(r) {
+		r.Header.Set("Connection", "Upgrade")
+	} else {
+		r.Header.Del("Connection")
+	}
 }
 
 // abortIfVisitorLeft drops the visitor's connection if they have gone, in which

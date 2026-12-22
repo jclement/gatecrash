@@ -1,6 +1,7 @@
 package server
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -33,19 +34,32 @@ func (s *Server) serveTCPForward(tunnel *TunnelState) error {
 
 	slog.Info("TCP forward listening", "tunnel", tunnel.ID, "addr", addr)
 
-	go func() {
-		defer listener.Close()
-		for {
-			conn, err := listener.Accept()
-			if err != nil {
-				slog.Debug("TCP accept stopped", "tunnel", tunnel.ID, "error", err)
-				return
-			}
-			go s.handleTCPConn(conn, tunnel)
-		}
-	}()
+	go s.acceptTCP(listener, port)
 
 	return nil
+}
+
+// acceptTCP forwards a listener's connections until it is closed. The tunnel is
+// looked up for each one, because a reload can give the port to another.
+func (s *Server) acceptTCP(l net.Listener, port int) {
+	defer l.Close()
+	for {
+		conn, err := l.Accept()
+		if errors.Is(err, net.ErrClosed) {
+			return
+		}
+		if err != nil {
+			slog.Warn("TCP accept failed, retrying", "port", port, "error", err)
+			time.Sleep(100 * time.Millisecond)
+			continue
+		}
+		tunnel := s.registry.FindByPort(port)
+		if tunnel == nil {
+			conn.Close()
+			continue
+		}
+		go s.handleTCPConn(conn, tunnel)
+	}
 }
 
 // reconcileTCPListeners starts listeners for new TCP tunnels and stops listeners
@@ -94,17 +108,7 @@ func (s *Server) reconcileTCPListeners() {
 			s.tcpListeners[port] = ln
 			slog.Info("TCP forward listening", "tunnel", tunnel.ID, "addr", addr)
 
-			go func(l net.Listener, t *TunnelState) {
-				defer l.Close()
-				for {
-					conn, err := l.Accept()
-					if err != nil {
-						slog.Debug("TCP accept stopped", "tunnel", t.ID, "error", err)
-						return
-					}
-					go s.handleTCPConn(conn, t)
-				}
-			}(ln, tunnel)
+			go s.acceptTCP(ln, port)
 		}
 	}
 }
@@ -120,10 +124,12 @@ func (s *Server) handleTCPConn(conn net.Conn, tunnel *TunnelState) {
 	// blocked client is simply dropped; IPs are enrolled out-of-band via the
 	// admin panel or enrollment link (the browser's egress IP matches the
 	// TCP client's).
-	if pol := s.registry.FindIPPolicy(tunnel.IPPolicy()); pol != nil {
+	// A policy that is named but not loaded admits nobody.
+	if id := tunnel.IPPolicy(); id != "" {
+		pol := s.registry.FindIPPolicy(id)
 		ip := tcpRemoteIP(conn)
-		if !pol.Allows(ip) && !s.ipAllow.IsGranted(pol.ID, ip) {
-			slog.Debug("ip policy blocked TCP conn", "tunnel", tunnel.ID, "policy", pol.ID, "remote", conn.RemoteAddr())
+		if pol == nil || (!pol.Allows(ip) && !s.ipAllow.IsGranted(id, ip)) {
+			slog.Debug("ip policy blocked TCP conn", "tunnel", tunnel.ID, "policy", id, "remote", conn.RemoteAddr())
 			return
 		}
 	}
@@ -158,8 +164,11 @@ func (s *Server) handleTCPConn(conn net.Conn, tunnel *TunnelState) {
 		// A channel-open timeout means the SSH transport is dead. Evict it from
 		// the pool FIRST so no concurrent connection picks it, then close it to
 		// unblock the parked OpenChannel goroutine and force a clean reconnect.
-		tunnel.RemoveClient(sshConn)
-		sshConn.Close()
+		// A refusal is an answer, so the transport is fine and stays.
+		if !channelRefused(err) {
+			tunnel.RemoveClient(sshConn)
+			sshConn.Close()
+		}
 		slog.Error("TCP forward: failed to open channel", "tunnel", tunnel.ID, "error", err)
 		return
 	}

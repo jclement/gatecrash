@@ -116,3 +116,13 @@ func TestCheckResult_Fields(t *testing.T) {
 		t.Fatal("expected update available")
 	}
 }
+
+func TestSelfUpdateRequiresChecksums(t *testing.T) {
+	if IsDocker() {
+		t.Skip("self-update is refused outright in Docker")
+	}
+	err := SelfUpdate("https://github.com/jclement/gatecrash/releases/download/v1.0.0/gatecrash_linux_amd64", "", "gatecrash")
+	if err == nil || !strings.Contains(err.Error(), "no checksums") {
+		t.Fatalf("got %v, want a refusal", err)
+	}
+}

@@ -57,9 +57,19 @@ const maxIdleConnsPerBackend = 64
 
 // Client connects to the gatecrash server and handles tunnel requests.
 type Client struct {
-	cfg        Config
-	version    string
-	httpClient *http.Client
+	cfg            Config
+	version        string
+	httpClient     *http.Client
+	insecureClient *http.Client // skips certificate checks, for "tls-insecure" targets only
+}
+
+// clientFor returns the HTTP client for a target's TLS mode. Each target gets
+// what it asked for, whatever the default target's mode is.
+func (c *Client) clientFor(tlsMode string) *http.Client {
+	if tlsMode == "tls-insecure" {
+		return c.insecureClient
+	}
+	return c.httpClient
 }
 
 // New creates a new client instance.
@@ -67,9 +77,6 @@ func New(cfg Config, version string) *Client {
 	c := &Client{cfg: cfg, version: version}
 
 	transport := http.DefaultTransport.(*http.Transport).Clone()
-	if cfg.TargetTLS == "tls-insecure" {
-		transport.TLSClientConfig = &tls.Config{InsecureSkipVerify: true}
-	}
 	// Bound a backend that accepts the connection and then never answers.
 	// Without this the forwarding goroutine — and the SSH channel it holds —
 	// parks forever, since nothing else in the path has a deadline.
@@ -101,12 +108,12 @@ func New(cfg Config, version string) *Client {
 	// since that header is forwarded verbatim and Go leaves an explicitly
 	// requested encoding alone.
 	transport.DisableCompression = true
-	c.httpClient = &http.Client{
-		Transport: transport,
-		CheckRedirect: func(*http.Request, []*http.Request) error {
-			return http.ErrUseLastResponse
-		},
-	}
+	insecure := transport.Clone()
+	insecure.TLSClientConfig = &tls.Config{InsecureSkipVerify: true}
+
+	noRedirects := func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	c.httpClient = &http.Client{Transport: transport, CheckRedirect: noRedirects}
+	c.insecureClient = &http.Client{Transport: insecure, CheckRedirect: noRedirects}
 
 	return c
 }

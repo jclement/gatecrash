@@ -1,6 +1,7 @@
 package server
 
 import (
+	"errors"
 	"fmt"
 	"log/slog"
 	"net"
@@ -115,6 +116,13 @@ func openChannelTimeout(conn gossh.Conn, chType string, data []byte, timeout tim
 	case <-time.After(timeout):
 		return nil, nil, fmt.Errorf("open %s channel: timed out after %s (client unresponsive)", chType, timeout)
 	}
+}
+
+// channelRefused reports whether err is the client declining a channel, as
+// opposed to not answering.
+func channelRefused(err error) bool {
+	var refused *gossh.OpenChannelError
+	return errors.As(err, &refused)
 }
 
 // setTCPKeepAlive enables OS-level TCP keepalives on a connection so a peer that

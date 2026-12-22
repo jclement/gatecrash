@@ -11,6 +11,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"runtime/debug"
 	"strings"
 	"time"
 
@@ -69,6 +70,13 @@ func channelContext(reqs <-chan *gossh.Request) (context.Context, context.Cancel
 // event stream) left the request running in the backend indefinitely.
 func (c *Client) serveTunneledRequest(ctx context.Context, ch gossh.Channel, br *bufio.Reader, data protocol.HTTPChannelData) {
 	start := time.Now()
+	// One request must not take down every other one this process is carrying.
+	defer func() {
+		if p := recover(); p != nil {
+			slog.Error("panic serving request", "method", data.Method, "host", data.Host,
+				"panic", p, "stack", string(debug.Stack()))
+		}
+	}()
 
 	// Read the HTTP request from the channel
 	req, err := http.ReadRequest(br)
@@ -90,12 +98,8 @@ func (c *Client) serveTunneledRequest(ctx context.Context, ch gossh.Channel, br 
 	requestRead := time.Now()
 
 	// Inject standard forwarding headers
-	// X-Forwarded-For: append client IP
-	if prior := req.Header.Get("X-Forwarded-For"); prior != "" {
-		req.Header.Set("X-Forwarded-For", prior+", "+data.RemoteAddr)
-	} else {
-		req.Header.Set("X-Forwarded-For", data.RemoteAddr)
-	}
+	// The edge is the first hop, so anything already here is the visitor's claim.
+	req.Header.Set("X-Forwarded-For", data.RemoteAddr)
 
 	if data.TLS {
 		req.Header.Set("X-Forwarded-Proto", "https")
@@ -108,11 +112,15 @@ func (c *Client) serveTunneledRequest(ctx context.Context, ch gossh.Channel, br 
 	req.Header.Set("X-Request-Id", data.RequestID)
 
 	// Resolve target based on incoming hostname (route map or default)
-	targetAddr, targetScheme, _ := c.resolveTarget(data.Host)
+	targetAddr, targetScheme, tlsMode := c.resolveTarget(data.Host)
 
 	// Rewrite the request URL to target the local service
-	targetURL := fmt.Sprintf("%s://%s%s", targetScheme, targetAddr, data.URI)
-	req.URL, _ = url.Parse(targetURL)
+	req.URL, err = backendURL(targetScheme, targetAddr, data.URI)
+	if err != nil {
+		slog.Warn("refused request target", "host", data.Host, "from", data.RemoteAddr, "error", err)
+		writeErrorResponse(ch, http.StatusBadRequest, "bad request target")
+		return
+	}
 	req.RequestURI = "" // Must be empty for http.Client
 
 	// Host header handling
@@ -133,7 +141,7 @@ func (c *Client) serveTunneledRequest(ctx context.Context, ch gossh.Channel, br 
 	}
 
 	// Forward to local target
-	resp, err := c.httpClient.Do(req.WithContext(ctx))
+	resp, err := c.clientFor(tlsMode).Do(req.WithContext(ctx))
 	if err != nil {
 		if ctx.Err() != nil {
 			logAbandoned(data, start)
@@ -218,6 +226,15 @@ func (c *Client) serveTunneledRequest(ctx context.Context, ch gossh.Channel, br 
 	}
 }
 
+// backendURL joins a visitor's request target to the backend's address. The
+// target must be a path, or it could change what the address means.
+func backendURL(scheme, addr, target string) (*url.URL, error) {
+	if !strings.HasPrefix(target, "/") {
+		return nil, fmt.Errorf("target %q is not a path", truncateURI(target))
+	}
+	return url.Parse(scheme + "://" + addr + target)
+}
+
 // logAbandoned records a request whose channel closed before its response was
 // complete. That is routine (a closed tab, a cancelled fetch), so not an error,
 // but it is logged at info like any finished request: a long-lived request that
@@ -273,7 +290,9 @@ func (c *Client) handleUpgrade(ctx context.Context, ch gossh.Channel, br *bufio.
 
 	// Wrap with TLS if the target requires it
 	if tlsMode != "" {
+		serverName, _, _ := net.SplitHostPort(target)
 		tlsConn := tls.Client(conn, &tls.Config{
+			ServerName:         serverName,
 			InsecureSkipVerify: tlsMode == "tls-insecure",
 		})
 		hsCtx, cancel := context.WithTimeout(ctx, upgradeSetupTimeout)
