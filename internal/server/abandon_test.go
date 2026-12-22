@@ -62,7 +62,6 @@ func tunnelTo(t *testing.T, agent func(gossh.Channel, <-chan *gossh.Request)) *h
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { client.Close() })
 	opens := client.HandleChannelOpen(protocol.ChannelHTTP)
 	go func() {
 		for newCh := range opens {
@@ -82,7 +81,10 @@ func tunnelTo(t *testing.T, agent func(gossh.Channel, <-chan *gossh.Request)) *h
 	visitors := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		s.proxyHTTP(w, r, tunnel)
 	}))
-	t.Cleanup(visitors.Close)
+	t.Cleanup(func() {
+		client.Close() // first: a stuck proxyHTTP would keep visitors.Close waiting
+		visitors.Close()
+	})
 	return visitors
 }
 
@@ -161,5 +163,62 @@ func TestPatientVisitorGetsSlowResponse(t *testing.T) {
 	defer resp.Body.Close()
 	if body, err := io.ReadAll(resp.Body); err != nil || string(body) != "echo" {
 		t.Fatalf("body %q, err %v", body, err)
+	}
+}
+
+// TestHalfClosedVisitorNeverGetsFalseSuccess: net/http reports a visitor who only
+// closed their sending side as gone. They are still reading, so what they must
+// not get is an invented empty 200 or a partial body that looks complete.
+func TestHalfClosedVisitorNeverGetsFalseSuccess(t *testing.T) {
+	for name, reply := range map[string]string{
+		"before headers": "",
+		"mid body":       "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			received := make(chan struct{})
+			visitors := tunnelTo(t, func(ch gossh.Channel, reqs <-chan *gossh.Request) {
+				if _, err := http.ReadRequest(bufio.NewReader(ch)); err != nil {
+					t.Errorf("agent read request: %v", err)
+				}
+				io.WriteString(ch, reply)
+				close(received)
+				gossh.DiscardRequests(reqs)
+			})
+			conn, err := net.Dial("tcp", visitors.Listener.Addr().String())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer conn.Close()
+			conn.SetDeadline(time.Now().Add(5 * time.Second))
+			io.WriteString(conn, "GET / HTTP/1.1\r\nHost: example.test\r\n\r\n")
+			br := bufio.NewReader(conn)
+			var resp *http.Response
+			if reply != "" {
+				if resp, err = http.ReadResponse(br, nil); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := io.ReadFull(resp.Body, make([]byte, 5)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			select {
+			case <-received:
+			case <-time.After(5 * time.Second):
+				t.Fatal("request never reached the agent")
+			}
+			if err := conn.(*net.TCPConn).CloseWrite(); err != nil {
+				t.Fatal(err)
+			}
+			if resp == nil {
+				if resp, err = http.ReadResponse(br, nil); err == nil {
+					t.Fatalf("got an invented %s", resp.Status)
+				}
+			} else if _, err = io.ReadAll(resp.Body); err == nil {
+				t.Fatal("partial body ended as if complete")
+			}
+			if ne, ok := err.(net.Error); ok && ne.Timeout() {
+				t.Fatal("connection left open")
+			}
+		})
 	}
 }

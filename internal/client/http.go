@@ -124,7 +124,7 @@ func (c *Client) serveTunneledRequest(ctx context.Context, ch gossh.Channel, br 
 	// transport strips hop-by-hop headers (Connection, Upgrade). Dial the
 	// backend directly and do raw bidirectional piping.
 	if isUpgradeRequest(req) {
-		c.handleUpgrade(ch, br, req, data)
+		c.handleUpgrade(ctx, ch, br, req, data)
 		return
 	}
 
@@ -153,7 +153,9 @@ func (c *Client) serveTunneledRequest(ctx context.Context, ch gossh.Channel, br 
 	// Body writes still pass straight through, so streaming is unaffected.
 	hw := &headerCoalescingWriter{dst: ch}
 	if err := resp.Write(hw); err != nil {
-		if ctx.Err() != nil {
+		// A failed write means the channel is gone, which the write can notice
+		// before ctx does. Otherwise the backend failed, unless ctx stopped it.
+		if hw.failed || ctx.Err() != nil {
 			logAbandoned(data, start)
 			return
 		}
@@ -161,7 +163,7 @@ func (c *Client) serveTunneledRequest(ctx context.Context, ch gossh.Channel, br 
 		return
 	}
 	if err := hw.Close(); err != nil {
-		slog.Error("failed to flush response headers to channel", "error", err)
+		logAbandoned(data, start)
 		return
 	}
 
@@ -223,6 +225,11 @@ func logAbandoned(data protocol.HTTPChannelData, start time.Time) {
 	)
 }
 
+// upgradeSetupTimeout bounds connecting to an upgrade backend, and separately its
+// TLS handshake. A backend that accepts and then says nothing would otherwise
+// hold the channel for good.
+const upgradeSetupTimeout = 10 * time.Second
+
 // handleUpgrade dials the backend directly and pipes the raw connection
 // through the SSH channel. This preserves hop-by-hop headers (Connection,
 // Upgrade) that http.Client would strip.
@@ -231,13 +238,17 @@ func logAbandoned(data protocol.HTTPChannelData, start time.Time) {
 // upgraded stream — piping from the raw channel instead would silently drop
 // them. The edge side has always done this correctly (it hands its own buffered
 // reader to the copy); this is the client side catching up.
-func (c *Client) handleUpgrade(ch gossh.Channel, br *bufio.Reader, req *http.Request, data protocol.HTTPChannelData) {
+//
+// ctx abandons the setup, up to and including sending the request. Once the pipe
+// is running the channel's own EOF ends it, after anything still buffered has
+// been delivered.
+func (c *Client) handleUpgrade(ctx context.Context, ch gossh.Channel, br *bufio.Reader, req *http.Request, data protocol.HTTPChannelData) {
 	target, _, tlsMode := c.resolveTarget(data.Host)
 
 	var conn net.Conn
 	var err error
 
-	conn, err = net.DialTimeout("tcp", target, 10*time.Second)
+	conn, err = (&net.Dialer{Timeout: upgradeSetupTimeout}).DialContext(ctx, "tcp", target)
 	if err != nil {
 		slog.Error("upgrade: failed to connect to target",
 			"target", target,
@@ -247,13 +258,19 @@ func (c *Client) handleUpgrade(ch gossh.Channel, br *bufio.Reader, req *http.Req
 		return
 	}
 	defer conn.Close()
+	rawConn := conn
+	stopWatching := context.AfterFunc(ctx, func() { rawConn.Close() })
+	defer stopWatching()
 
 	// Wrap with TLS if the target requires it
 	if tlsMode != "" {
 		tlsConn := tls.Client(conn, &tls.Config{
 			InsecureSkipVerify: tlsMode == "tls-insecure",
 		})
-		if err := tlsConn.Handshake(); err != nil {
+		hsCtx, cancel := context.WithTimeout(ctx, upgradeSetupTimeout)
+		err := tlsConn.HandshakeContext(hsCtx)
+		cancel()
+		if err != nil {
 			slog.Error("upgrade: TLS handshake failed",
 				"target", target,
 				"error", err,
@@ -273,6 +290,8 @@ func (c *Client) handleUpgrade(ch gossh.Channel, br *bufio.Reader, req *http.Req
 		writeErrorResponse(ch, http.StatusBadGateway, "target write failed")
 		return
 	}
+
+	stopWatching()
 
 	slog.Info("upgrade",
 		"uri", data.URI,
@@ -351,11 +370,21 @@ type headerCoalescingWriter struct {
 	dst  io.Writer
 	buf  []byte
 	done bool // header block emitted; everything after streams through
+
+	failed bool // dst refused a write
+}
+
+// emit writes to dst, remembering a failure so that the caller can tell a lost
+// destination from a source that broke.
+func (w *headerCoalescingWriter) emit(p []byte) (int, error) {
+	n, err := w.dst.Write(p)
+	w.failed = w.failed || err != nil
+	return n, err
 }
 
 func (w *headerCoalescingWriter) Write(p []byte) (int, error) {
 	if w.done {
-		return w.dst.Write(p)
+		return w.emit(p)
 	}
 	w.buf = append(w.buf, p...)
 
@@ -373,13 +402,13 @@ func (w *headerCoalescingWriter) Write(p []byte) (int, error) {
 	// Emit the header block as one write, then whatever body bytes arrived with
 	// it as a second — never merged, so a first SSE event is not held back.
 	end += len(headerTerminator)
-	if _, err := w.dst.Write(w.buf[:end]); err != nil {
+	if _, err := w.emit(w.buf[:end]); err != nil {
 		return 0, err
 	}
 	rest := w.buf[end:]
 	w.done, w.buf = true, nil
 	if len(rest) > 0 {
-		if _, err := w.dst.Write(rest); err != nil {
+		if _, err := w.emit(rest); err != nil {
 			return 0, err
 		}
 	}
@@ -394,7 +423,7 @@ func (w *headerCoalescingWriter) flushBuffered() error {
 	}
 	buf := w.buf
 	w.buf = nil
-	_, err := w.dst.Write(buf)
+	_, err := w.emit(buf)
 	return err
 }
 

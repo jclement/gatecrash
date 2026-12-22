@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -104,7 +105,11 @@ func TestAbandonedRequestIsCancelledAtBackend(t *testing.T) {
 						}
 					})
 					ch, conn := open(t, c)
-					<-reached
+					select {
+					case <-reached:
+					case <-time.After(5 * time.Second):
+						t.Fatal("request never reached the backend")
+					}
 					if streaming {
 						// The stream is established end to end before leaving.
 						if _, err := http.ReadResponse(bufio.NewReader(ch), nil); err != nil {
@@ -147,5 +152,54 @@ func TestEndOfRequestIsNotADeparture(t *testing.T) {
 				t.Fatalf("body %q, err %v", body, err)
 			}
 		})
+	}
+}
+
+// TestAbandonedUpgradeSetup: an upgrade backend that accepts and never finishes
+// TLS must be let go when the visitor leaves.
+func TestAbandonedUpgradeSetup(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	greeted, released := make(chan struct{}), make(chan struct{})
+	go func() {
+		conn, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		conn.Read(make([]byte, 1)) // the ClientHello has begun
+		close(greeted)
+		io.Copy(io.Discard, conn) // returns when the agent hangs up
+		close(released)
+	}()
+	host, port := splitHostPort(t, ln.Addr().String())
+	c := New(Config{TargetHost: host, TargetPort: port, TargetTLS: "tls-insecure"}, "test")
+	conn, _, agent := sshPair(t)
+	opens := agent.HandleChannelOpen(protocol.ChannelHTTP)
+	go func() {
+		for newCh := range opens {
+			go c.handleHTTPChannel(newCh)
+		}
+	}()
+	ch, reqs, err := conn.OpenChannel(protocol.ChannelHTTP, gossh.Marshal(testRequestData))
+	if err != nil {
+		t.Fatal(err)
+	}
+	go gossh.DiscardRequests(reqs)
+	io.WriteString(ch, "GET / HTTP/1.1\r\nHost: example.test\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n")
+	for _, step := range []struct {
+		done chan struct{}
+		what string
+		then func()
+	}{{greeted, "handshake never started", func() { ch.Close() }}, {released, "backend still held 5s after the visitor left", func() {}}} {
+		select {
+		case <-step.done:
+			step.then()
+		case <-time.After(5 * time.Second):
+			t.Fatal(step.what)
+		}
 	}
 }

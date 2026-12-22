@@ -105,9 +105,7 @@ func (s *Server) proxyHTTP(w http.ResponseWriter, r *http.Request, tunnel *Tunne
 	// Write the HTTP request in wire format to the channel
 	cw := &countingWriter{w: ch}
 	if err := r.Write(cw); err != nil {
-		if visitorLeft(r, tunnel.ID) {
-			return
-		}
+		abortIfVisitorLeft(r, tunnel.ID)
 		slog.Error("failed to write request to tunnel", "tunnel", tunnel.ID, "error", err)
 		http.Error(w, "tunnel write failed", http.StatusBadGateway)
 		return
@@ -128,9 +126,7 @@ func (s *Server) proxyHTTP(w http.ResponseWriter, r *http.Request, tunnel *Tunne
 	chReader := bufio.NewReader(ch)
 	resp, err := http.ReadResponse(chReader, r)
 	if err != nil {
-		if visitorLeft(r, tunnel.ID) {
-			return
-		}
+		abortIfVisitorLeft(r, tunnel.ID)
 		slog.Error("failed to read response from tunnel", "tunnel", tunnel.ID, "error", err)
 		http.Error(w, "tunnel read failed", http.StatusBadGateway)
 		return
@@ -173,9 +169,7 @@ func (s *Server) proxyHTTP(w http.ResponseWriter, r *http.Request, tunnel *Tunne
 	var srcErr *sourceError
 	if errors.As(copyErr, &srcErr) {
 		// Closing the channel on departure cuts the body short too, by design.
-		if visitorLeft(r, tunnel.ID) {
-			return
-		}
+		abortIfVisitorLeft(r, tunnel.ID)
 		slog.Error("truncated response body from tunnel",
 			"tunnel", tunnel.ID,
 			"uri", data.URI,
@@ -201,15 +195,19 @@ func (s *Server) proxyHTTP(w http.ResponseWriter, r *http.Request, tunnel *Tunne
 	)
 }
 
-// visitorLeft reports whether r's visitor has gone, in which case a tunnel error
-// is our own closing of the channel rather than a fault worth reporting.
-func visitorLeft(r *http.Request, tunnelID string) bool {
+// abortIfVisitorLeft drops the visitor's connection if they have gone, in which
+// case a tunnel error is our own closing of the channel rather than a fault.
+//
+// It must abort, not return. net/http also reports a visitor who only closed
+// their sending side as gone, and one of those is still reading: returning would
+// hand them an empty 200, or a cleanly ended partial body, as if it were real.
+func abortIfVisitorLeft(r *http.Request, tunnelID string) {
 	if r.Context().Err() == nil {
-		return false
+		return
 	}
 	slog.Debug("visitor left before the response finished",
 		"tunnel", tunnelID, "method", r.Method, "uri", r.RequestURI, "host", r.Host)
-	return true
+	panic(http.ErrAbortHandler)
 }
 
 // handleWebSocketUpgrade hijacks the connection for bidirectional streaming.
